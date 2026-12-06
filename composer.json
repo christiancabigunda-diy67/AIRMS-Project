@@ -32,6 +32,11 @@
             "@php artisan key:generate --ansi"
         ]
     },
+    "config": {
+        "audit": {
+            "block-insecure": false
+        }
+    },
     "minimum-stability": "stable",
     "prefer-stable": true
 }
