@@ -34,6 +34,7 @@ class ReportController extends Controller
                 'slim_gallons' => (int) $orders->where('container_size', 'Slim gallon')->sum('quantity'),
                 'cash_orders' => $orders->where('payment_method', 'cash')->count(),
                 'gcash_orders' => $orders->where('payment_method', 'gcash')->count(),
+                'all_time_revenue' => (float) Order::where('status', 'completed')->sum('total_price'),
             ],
             'orders' => $orders,
         ]);

@@ -18,6 +18,7 @@ const state = {
   sales: null,
   forecasts: [],
   staff: [],
+  todayTransactions: [],
   txnScope: 'today',
   txnDate: localDateKey(new Date()),
   txnSearch: '',
@@ -70,8 +71,8 @@ function show(v) {
 
 function nav() {
   $('#topnav').innerHTML = state.user
-    ? `<span class="signed">${esc(state.user.full_name)} · ${roleName(state.user.role)}</span><button class="navbtn" onclick="logout()">Sign out</button>`
-    : `<button class="navbtn" onclick="show('home')">Order water</button><button class="navbtn" onclick="show('track')">Track order</button><button class="navbtn" onclick="show('login')">Staff sign in</button>`;
+    ? `<span class="signed">${esc(state.user.full_name)} · ${roleName(state.user.role)}</span><button class="navbtn iconbtn" aria-label="Sign out" title="Sign out" onclick="logout()"><img class="navicon" src="Design/icons/logout.png" alt=""></button>`
+    : `<button class="navbtn iconbtn" aria-label="Order water" title="Order water" onclick="show('home')"><img class="navicon" src="Design/icons/cart.png" alt=""></button><button class="navbtn iconbtn" aria-label="Track order" title="Track order" onclick="show('track')"><img class="navicon" src="Design/icons/search.png" alt=""></button><button class="navbtn iconbtn" aria-label="Staff sign in" title="Staff sign in" onclick="show('login')"><img class="navicon" src="Design/icons/user.png" alt=""></button>`;
 }
 
 function render() {
@@ -85,12 +86,46 @@ function render() {
   const a = $('#app');
   if (state.user) {
     a.innerHTML = dashboard();
+    afterRender();
     return;
   }
   if (state.view === 'home') a.innerHTML = customer();
   else if (state.view === 'track') a.innerHTML = tracking();
   else if (state.view === 'confirm') a.innerHTML = confirmation();
   else a.innerHTML = login();
+  afterRender();
+}
+
+function afterRender() {
+  if (state.user && ['overview', 'reports'].includes(state.activeTab)) {
+    countUp();
+  }
+}
+
+function countUp() {
+  const els = document.querySelectorAll('#app [data-count]');
+  if (!els.length) return;
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const fmt = (el, val) => el.dataset.money === '1'
+    ? money(Math.round(val))
+    : Math.round(val).toLocaleString('en-PH');
+  els.forEach(el => {
+    const target = Number(el.dataset.count) || 0;
+    if (reduced || target === 0) {
+      el.textContent = fmt(el, target);
+      return;
+    }
+    const start = performance.now();
+    const dur = 420;
+    const step = now => {
+      const p = Math.min(1, (now - start) / dur);
+      const eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = fmt(el, target * eased);
+      if (p < 1) requestAnimationFrame(step);
+      else el.textContent = fmt(el, target);
+    };
+    requestAnimationFrame(step);
+  });
 }
 
 /* ---- Customer Flow ---- */
@@ -240,7 +275,7 @@ async function signIn(e) {
     state.token = res.token;
     state.user = res.user;
     sessionStorage.setItem('airms-token', res.token);
-    state.activeTab = res.user.role === 'rider' ? 'deliveries' : 'orders';
+    state.activeTab = tabs[res.user.role][0][0];
     await loadDashboardData();
     render();
     if (state.user.role !== 'rider' && state.lowAlerts.length) {
@@ -263,7 +298,7 @@ async function logout() {
 const tabs = {
   employee: [['orders', 'Orders'], ['transactions', 'Transactions'], ['inventory', 'Inventory']],
   rider: [['deliveries', 'My deliveries']],
-  owner: [['orders', 'Orders'], ['transactions', 'Transactions'], ['inventory', 'Inventory'], ['reports', 'Sales reports'], ['accounts', 'Staff accounts']],
+  owner: [['overview', 'Overview'], ['orders', 'Orders'], ['transactions', 'Transactions'], ['inventory', 'Inventory'], ['reports', 'Sales reports'], ['accounts', 'Staff accounts']],
 };
 
 async function loadDashboardData() {
@@ -272,12 +307,18 @@ async function loadDashboardData() {
   if (state.user.role !== 'rider') {
     jobs.push(api('/riders').then(d => { state.riders = d; }));
     jobs.push(api('/inventory').then(d => { state.inventory = d.items; state.lowAlerts = d.low_stock_alerts || []; }));
-    jobs.push(api(`/transactions?scope=${state.txnScope}&date=${state.txnDate}&search=${encodeURIComponent(state.txnSearch)}`).then(d => { state.transactions = d; }));
+    jobs.push(api(`/transactions?scope=${state.txnScope}&date=${state.txnDate}&search=${encodeURIComponent(state.txnSearch)}`).then(d => {
+      state.transactions = d;
+      if (state.txnScope === 'today' && !state.txnSearch) state.todayTransactions = d;
+    }));
   }
   if (state.user.role === 'owner') {
     jobs.push(api(`/reports/sales?mode=${state.reportMode}&date=${state.reportDate}`).then(d => { state.sales = d; }));
     jobs.push(api('/reports/forecast').then(d => { state.forecasts = d; }));
     jobs.push(api('/staff').then(d => { state.staff = d; }));
+    if (state.txnScope !== 'today' || state.txnSearch) {
+      jobs.push(api('/transactions?scope=today').then(d => { state.todayTransactions = d; }));
+    }
   }
   await Promise.all(jobs);
 }
@@ -296,6 +337,7 @@ function dashboard() {
 
 function tabContent() {
   return ({
+    overview: ownerOverviewView,
     orders: ordersView,
     deliveries: deliveriesView,
     transactions: transactionsView,
@@ -380,14 +422,25 @@ async function setTxnFilter(scope) {
 }
 
 /* ---- Inventory ---- */
+function lowItems() {
+  return state.lowAlerts.length
+    ? state.lowAlerts
+    : state.inventory.filter(i => i.stock_state === 'filled' && i.quantity_on_hand <= i.low_stock_threshold);
+}
+
+function stockMeter(filled) {
+  const low = filled.quantity_on_hand <= filled.low_stock_threshold;
+  const max = Math.max(filled.low_stock_threshold * 3, filled.quantity_on_hand, 1);
+  return `<div class="meter ${low ? 'low' : ''}"><i style="width:${Math.min(100, Math.round(filled.quantity_on_hand / max * 100))}%"></i><u style="left:${Math.min(100, Math.round(filled.low_stock_threshold / max * 100))}%"></u></div>`;
+}
+
 function inventoryView() {
   return `<div class="heading"><div><span class="eyebrow">STOCK CONTROL</span><h1>Inventory</h1></div></div><div class="inventory-grid">${SIZES.map(size => {
     const filled = state.inventory.find(i => i.item_type === size && i.stock_state === 'filled');
     const empty = state.inventory.find(i => i.item_type === size && i.stock_state === 'empty');
     if (!filled || !empty) return '';
     const low = filled.quantity_on_hand <= filled.low_stock_threshold;
-    const max = Math.max(filled.low_stock_threshold * 3, filled.quantity_on_hand, 1);
-    return `<article class="panel stock"><h2>${size}</h2><span class="${low ? 'low' : 'pill'}">${filled.quantity_on_hand === 0 ? 'Out of stock' : low ? 'Low stock' : 'In stock'} · threshold ${filled.low_stock_threshold}</span><div class="meter ${low ? 'low' : ''}"><i style="width:${Math.min(100, Math.round(filled.quantity_on_hand / max * 100))}%"></i><u style="left:${Math.min(100, Math.round(filled.low_stock_threshold / max * 100))}%"></u></div><div class="stock-count"><div><small>Filled containers</small><b>${filled.quantity_on_hand}</b></div><div><small>Empty containers</small><b>${empty.quantity_on_hand}</b></div></div><div class="actions"><button class="quiet" onclick="adjustStock(${filled.item_id},-1)">− filled</button><button class="quiet" onclick="adjustStock(${filled.item_id},1)">+ filled</button><button class="quiet" onclick="adjustStock(${empty.item_id},-1)">− empty</button><button class="quiet" onclick="adjustStock(${empty.item_id},1)">+ empty</button></div>${state.user.role === 'owner' ? `<label class="threshold">Low-stock threshold<span><input type="number" min="0" max="999" value="${filled.low_stock_threshold}" onchange="setThreshold(${filled.item_id},this.value)"><small>filled containers</small></span></label>` : `<p class="hint">Low-stock threshold: ${filled.low_stock_threshold} (set by Owner)</p>`}</article>`;
+    return `<article class="panel stock"><h2>${size}</h2><span class="${low ? 'low' : 'pill'}">${filled.quantity_on_hand === 0 ? 'Out of stock' : low ? 'Low stock' : 'In stock'} · threshold ${filled.low_stock_threshold}</span>${stockMeter(filled)}<div class="stock-count"><div><small>Filled containers</small><b>${filled.quantity_on_hand}</b></div><div><small>Empty containers</small><b>${empty.quantity_on_hand}</b></div></div><div class="actions"><button class="quiet" onclick="adjustStock(${filled.item_id},-1)">− filled</button><button class="quiet" onclick="adjustStock(${filled.item_id},1)">+ filled</button><button class="quiet" onclick="adjustStock(${empty.item_id},-1)">− empty</button><button class="quiet" onclick="adjustStock(${empty.item_id},1)">+ empty</button></div>${state.user.role === 'owner' ? `<label class="threshold">Low-stock threshold<span><input type="number" min="0" max="999" value="${filled.low_stock_threshold}" onchange="setThreshold(${filled.item_id},this.value)"><small>filled containers</small></span></label>` : `<p class="hint">Low-stock threshold: ${filled.low_stock_threshold} (set by Owner)</p>`}</article>`;
   }).join('')}</div>`;
 }
 
@@ -411,9 +464,10 @@ async function setThreshold(itemId, val) {
 }
 
 function stockBanner() {
-  if (state.user.role === 'rider' || !state.lowAlerts.length) return '';
-  const out = state.lowAlerts.some(a => a.quantity_on_hand === 0);
-  return `<div class="stock-alert ${out ? 'critical' : ''}" role="alert"><div><b>${out ? 'Out of stock' : 'Low stock alert'}</b><span>${state.lowAlerts.map(a => `${esc(a.item_type)}: ${a.quantity_on_hand} filled left (threshold ${a.low_stock_threshold})`).join(' · ')}</span></div>${state.activeTab === 'inventory' ? '' : `<button class="primary small" onclick="switchTab('inventory')">Open inventory</button>`}</div>`;
+  const low = lowItems();
+  if (state.user.role === 'rider' || !low.length) return '';
+  const out = low.some(a => a.quantity_on_hand === 0);
+  return `<div class="stock-alert ${out ? 'critical' : ''}" role="alert"><div><b>${out ? 'Out of stock' : 'Low stock alert'}</b><span>${low.map(a => `${esc(a.item_type)}: ${a.quantity_on_hand} filled left (threshold ${a.low_stock_threshold})`).join(' · ')}</span></div>${state.activeTab === 'inventory' ? '' : `<button class="primary small" onclick="switchTab('inventory')">Open inventory</button>`}</div>`;
 }
 
 /* ---- Sales Reports & Demand Forecast ---- */
@@ -448,18 +502,101 @@ function lineChart(labels, series, fmt, title) {
   return `<figure class="chart-card"><figcaption><span>${esc(title)}</span><span class="lc-legend">${series.map(s => `<span><i style="background:${s.color}"></i>${esc(s.name)}</span>`).join('')}</span></figcaption><svg class="line-chart" viewBox="0 0 ${W} ${H}"><defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ce1e6" stop-opacity=".4"/><stop offset="1" stop-color="#5ce1e6" stop-opacity="0"/></linearGradient></defs>${[0, 1, 2, 3, 4].map(g => `<line class="lc-grid" x1="${L}" x2="${W - R}" y1="${y(top * g / 4)}" y2="${y(top * g / 4)}"/><text class="lc-axis" x="${L - 8}" y="${y(top * g / 4) + 4}" text-anchor="end">${tk(top * g / 4)}</text>`).join('')}${labels.map((l, i) => i % k ? '' : `<text class="lc-axis" x="${x(i)}" y="${H - 8}" text-anchor="middle">${esc(l)}</text>`).join('')}${series.length === 1 ? `<path class="lc-area" d="${path(series[0].v)}L${x(n - 1)} ${y(0)}L${x(0)} ${y(0)}Z" fill="url(#${id})"/>` : ''}${series.map(s => `<path class="lc-line" pathLength="1" d="${path(s.v)}" stroke="${s.color}"/>${s.v.map((v, i) => `<circle class="lc-dot" cx="${x(i)}" cy="${y(v)}" r="4" stroke="${s.color}"><title>${esc(labels[i])} · ${esc(s.name)}: ${fmt(v)}</title></circle>`).join('')}`).join('')}</svg></figure>`;
 }
 
+function reportChart(bins) {
+  const L = bins.map(b => b.label);
+  const g = z => bins.map(b => b.orders.filter(o => o.container_size === z).reduce((n, o) => n + o.quantity, 0));
+  return lineChart(L, [{ name: 'Revenue', color: '#0097b2', v: bins.map(b => b.sales) }], money, 'Revenue (₱)')
+    + lineChart(L, [{ name: 'Round gallon', color: '#0097b2', v: g('Round gallon') }, { name: 'Slim gallon', color: '#d97706', v: g('Slim gallon') }], v => v + ' gal', 'Gallons sold');
+}
+
 function reportsView() {
   const s = state.sales?.summary || { revenue: 0, completed_orders: 0, round_gallons: 0, slim_gallons: 0, cash_orders: 0, gcash_orders: 0 };
   const bins = reportBuckets(state.sales?.orders || []);
-  const L = bins.map(b => b.label);
-  const g = z => bins.map(b => b.orders.filter(o => o.container_size === z).reduce((n, o) => n + o.quantity, 0));
-  const charts = lineChart(L, [{ name: 'Revenue', color: '#0097b2', v: bins.map(b => b.sales) }], money, 'Revenue (₱)')
-    + lineChart(L, [{ name: 'Round gallon', color: '#0097b2', v: g('Round gallon') }, { name: 'Slim gallon', color: '#d97706', v: g('Slim gallon') }], v => v + ' gal', 'Gallons sold');
+  const charts = reportChart(bins);
 
   return `<div class="heading"><div><span class="eyebrow">OWNER OVERVIEW</span><h1>Sales reports &amp; Forecast</h1></div></div>
-<div class="kpis report-kpis"><article class="panel"><small>Revenue in selected period</small><b>${money(s.revenue)}</b></article><article class="panel"><small>Completed orders</small><b>${s.completed_orders}</b></article><article class="panel"><small>Round / Slim gallons</small><b>${s.round_gallons} / ${s.slim_gallons}</b></article><article class="panel"><small>Cash / GCash orders</small><b>${s.cash_orders} / ${s.gcash_orders}</b></article></div>
+<div class="kpis report-kpis"><article class="panel"><small>Revenue in selected period</small><b data-count="${s.revenue}" data-money="1">${money(s.revenue)}</b></article><article class="panel"><small>Completed orders</small><b data-count="${s.completed_orders}">${s.completed_orders}</b></article><article class="panel"><small>Round / Slim gallons</small><b>${s.round_gallons} / ${s.slim_gallons}</b></article><article class="panel"><small>Cash / GCash orders</small><b>${s.cash_orders} / ${s.gcash_orders}</b></article></div>
 <div class="panel report-panel"><div class="report-controls"><div class="report-tabs">${[['today', 'Today'], ['week', 'This Week'], ['month', 'This Month'], ['3', '3 Months'], ['6', '6 Months'], ['year', '1 Year']].map(([k, lbl]) => `<button class="filter-chip ${state.reportMode === k ? 'active' : ''}" onclick="setReportMode('${k}')">${lbl}</button>`).join('')}</div><label class="report-date">Selected date<input type="date" value="${state.reportDate}" onchange="state.reportDate=this.value;setReportMode(state.reportMode)" ${['week', 'month'].includes(state.reportMode) ? '' : 'disabled'}></label></div><div class="export-bar"><button class="primary small" onclick="exportReport()">Export CSV</button><button class="quiet" onclick="window.print()">Print / Save PDF</button></div>${charts}</div>
 <div class="panel forecast-card"><div class="forecast-head"><div><span class="eyebrow">DEMAND FORECASTING</span><h2>7-Day Predicted Gallon Demand</h2></div><button class="primary small" onclick="runForecast()">Generate forecast</button></div><div class="tablewrap"><table><thead><tr><th>Date</th><th>Container size</th><th>Predicted gallons</th><th>Model</th></tr></thead><tbody>${state.forecasts.map(f => `<tr><td>${esc(f.forecast_date)}</td><td>${esc(f.container_size)}</td><td><b>${f.predicted_quantity}</b></td><td>${esc(f.model_used)}</td></tr>`).join('') || '<tr><td colspan="4">No forecast generated yet. Click "Generate forecast".</td></tr>'}</tbody></table></div></div>`;
+}
+
+/* ---- Owner Overview & Collapsible Modules ---- */
+const OWNER_MODULES = ['kpis', 'reports', 'orders', 'transactions', 'inventory', 'staff'];
+window.ownerCollapsed = window.ownerCollapsed || {};
+
+function ownerModule(key, eyebrow, title, toolsHtml, bodyHtml, extraClass = '') {
+  const collapsed = !!window.ownerCollapsed[key];
+  const label = `${collapsed ? 'Expand' : 'Collapse'} ${title}`;
+  return `<section class="panel owner-section ${extraClass} ${collapsed ? 'is-collapsed' : ''}"><div class="owner-section-head"><div><span class="eyebrow">${eyebrow}</span><h2>${title}</h2></div><div class="owner-section-tools">${toolsHtml || ''}<button type="button" class="collapse-btn" onclick="toggleOwnerModule('${key}')" aria-label="${esc(label)}" title="${esc(label)}" aria-expanded="${!collapsed}" aria-controls="owner-mod-${key}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 7.5L10 12.5L15 7.5"/></svg></button></div></div><div id="owner-mod-${key}" class="owner-module-body" ${collapsed ? 'hidden' : ''}>${bodyHtml}</div></section>`;
+}
+
+function toggleOwnerModule(key) {
+  window.ownerCollapsed[key] = !window.ownerCollapsed[key];
+  render();
+}
+
+function toggleAllOwnerModules() {
+  const allCollapsed = OWNER_MODULES.every(k => !!window.ownerCollapsed[k]);
+  OWNER_MODULES.forEach(k => { window.ownerCollapsed[k] = !allCollapsed; });
+  render();
+}
+
+function ownerOverviewView() {
+  const s = state.sales?.summary || { revenue: 0, completed_orders: 0, round_gallons: 0, slim_gallons: 0, cash_orders: 0, gcash_orders: 0, all_time_revenue: 0 };
+  const periodOrders = state.sales?.orders || [];
+  const bins = reportBuckets(periodOrders);
+  const low = lowItems();
+  const todayOrders = state.todayTransactions.length ? state.todayTransactions : state.transactions;
+  const todayCompleted = todayOrders.filter(o => o.status === 'completed');
+  const todaySales = todayCompleted.reduce((n, o) => n + Number(o.total_price || 0), 0);
+  const allTimeRevenue = s.all_time_revenue ?? s.revenue ?? 0;
+  const allCollapsed = OWNER_MODULES.every(k => !!window.ownerCollapsed[k]);
+
+  const pendingCount = state.orders.filter(o => o.status === 'pending').length;
+  const outCount = state.orders.filter(o => o.status === 'out_for_delivery').length;
+  const cashTotal = periodOrders.filter(o => o.payment_method === 'cash').reduce((n, o) => n + Number(o.total_price || 0), 0);
+  const gcashTotal = periodOrders.filter(o => o.payment_method === 'gcash').reduce((n, o) => n + Number(o.total_price || 0), 0);
+  const pickupCount = periodOrders.filter(o => o.fulfillment_type === 'pickup').length;
+  const deliveryCount = periodOrders.filter(o => o.fulfillment_type === 'delivery').length;
+  const mixTotal = pickupCount + deliveryCount;
+  const pickupPct = mixTotal ? Math.round(pickupCount / mixTotal * 100) : 0;
+  const deliveryPct = mixTotal ? 100 - pickupPct : 0;
+
+  const heroHtml = `<section class="hero owner-hero"><div class="hero-copy"><span class="eyebrow">OWNER COMMAND CENTER · AQUASERV STA. MESA</span><h1>Full station overview,<br><em>ready to analyze.</em></h1><p>Live orders, payment transactions, sales analytics, container stock, and staff activity on one page.</p><div class="owner-hero-badges"><span class="hero-badge">${state.orders.length} active order${state.orders.length === 1 ? '' : 's'}</span><span class="hero-badge">${todayOrders.length} placed today</span><span class="hero-badge">${low.length ? `${low.length} low-stock alert${low.length === 1 ? '' : 's'}` : 'Stock levels healthy'}</span></div></div><div class="owner-hero-side"><div class="clock-pill"><span>LOCAL TIME · ${dateText(new Date()).toUpperCase()}</span><b id="live-clock">${clockText()}</b></div><div class="owner-hero-stat"><small>Today’s completed sales</small><b data-count="${todaySales}" data-money="1">${money(todaySales)}</b><span>${todayCompleted.length} completed · All-time ${money(allTimeRevenue)}</span></div><div class="owner-hero-actions"><button type="button" class="primary small" onclick="exportReport()">Export CSV</button><button type="button" class="quiet" onclick="window.print()">Print / PDF</button><button type="button" class="quiet" onclick="toggleAllOwnerModules()">${allCollapsed ? 'Expand all' : 'Collapse all'}</button></div></div></section>`;
+
+  const kpisBody = `<div class="kpis owner-kpis" aria-label="Key business metrics"><article class="panel"><small>Period revenue</small><b data-count="${s.revenue}" data-money="1">${money(s.revenue)}</b><span class="kpi-sub">${s.round_gallons} Round · ${s.slim_gallons} Slim gal</span></article><article class="panel"><small>Active order queue</small><b data-count="${state.orders.length}">${state.orders.length}</b><span class="kpi-sub">${pendingCount} pending · ${outCount} out for delivery</span></article><article class="panel"><small>Cash vs GCash</small><b>${money(cashTotal)} / ${money(gcashTotal)}</b><span class="kpi-sub">${s.cash_orders} cash · ${s.gcash_orders} GCash</span></article><article class="panel"><small>Pickup vs Delivery</small><b>${pickupCount} / ${deliveryCount}</b><span class="kpi-sub">${pickupPct}% pickup · ${deliveryPct}% delivery</span></article></div>`;
+
+  const inventoryBody = `<div class="owner-mini-stock">${SIZES.map(size => {
+    const filled = state.inventory.find(i => i.item_type === size && i.stock_state === 'filled');
+    const empty = state.inventory.find(i => i.item_type === size && i.stock_state === 'empty');
+    if (!filled || !empty) return '';
+    const isLow = filled.quantity_on_hand <= filled.low_stock_threshold;
+    return `<article class="stock-mini-card"><div class="stock-mini-top"><b>${size}</b><span class="${isLow ? 'low' : 'pill'}">${filled.quantity_on_hand === 0 ? 'Out of stock' : isLow ? 'Low stock' : 'In stock'}</span></div>${stockMeter(filled)}<div class="stock-mini-nums"><span>Filled: <b>${filled.quantity_on_hand}</b></span><span>Empty: <b>${empty.quantity_on_hand}</b></span><span>Threshold: <b>${filled.low_stock_threshold}</b></span></div><div class="actions"><button type="button" class="quiet" onclick="adjustStock(${filled.item_id},-1)">− filled</button><button type="button" class="quiet" onclick="adjustStock(${filled.item_id},1)">+ filled</button></div></article>`;
+  }).join('') || '<div class="empty owner-empty">No inventory items loaded.</div>'}</div>`;
+
+  const reportsBody = `<div class="report-controls"><div class="report-tabs">${[['today', 'Today'], ['week', 'This Week'], ['month', 'This Month'], ['3', '3 Months'], ['6', '6 Months'], ['year', '1 Year']].map(([k, lbl]) => `<button type="button" class="filter-chip ${state.reportMode === k ? 'active' : ''}" onclick="setReportMode('${k}')">${lbl}</button>`).join('')}</div><label class="report-date">Selected date<input type="date" value="${state.reportDate}" onchange="state.reportDate=this.value;setReportMode(state.reportMode)" ${['week', 'month'].includes(state.reportMode) ? '' : 'disabled'}></label></div><div class="owner-charts">${reportChart(bins)}</div><div class="chart-summary"><span>${s.completed_orders} completed orders · ${s.round_gallons + s.slim_gallons} gallons sold</span><b>${money(s.revenue)}</b></div>`;
+
+  const ordersBody = state.orders.length
+    ? `<div class="order-list">${state.orders.slice(0, 6).map(orderCard).join('')}</div>${state.orders.length > 6 ? `<p class="hint owner-more">Showing 6 of ${state.orders.length} active orders. <button type="button" class="lnk" onclick="switchTab('orders')">View all active orders</button></p>` : ''}`
+    : '<div class="empty owner-empty">No active orders right now. New customer orders will appear here immediately.</div>';
+
+  const recentTxns = state.transactions.slice(0, 8);
+  const transactionsBody = `<form class="owner-inline-search" onsubmit="event.preventDefault();state.txnSearch=$('#owner-txn-search').value;loadDashboardData().then(render)"><input id="owner-txn-search" value="${esc(state.txnSearch)}" placeholder="Filter ID or customer"><button class="primary small">Filter</button></form><div class="tablewrap"><table><thead><tr><th>Date</th><th>Time</th><th>Tracking #</th><th>Customer</th><th>Fulfillment</th><th>Items</th><th>Payment</th><th>Total</th><th>Status</th><th>Processed by</th><th>Proof</th></tr></thead><tbody>${recentTxns.map(o => `<tr><td>${dateText(o.created_at)}</td><td>${time12(o.created_at)}</td><td><span class="tracking-chip">${esc(o.tracking_id)}</span></td><td>${esc(o.customer_name)}</td><td>${o.fulfillment_type === 'delivery' ? 'Delivery' : 'Pickup'}</td><td>${o.quantity} × ${esc(o.container_size)}</td><td>${o.payment_method === 'gcash' ? 'GCash' : 'Cash'}</td><td>${money(o.total_price)}</td><td><span class="status ${statusClass(o.status)}">${statusLabel(o.status)}</span></td><td>${esc(o.transaction?.processor?.full_name || '—')}</td><td>${o.delivery_proof_image_url ? `<button type="button" class="quiet view-proof" onclick="viewProof('${esc(o.tracking_id)}','${esc(o.delivery_proof_image_url)}','${esc(o.customer_name)}','${esc(o.rider?.full_name || 'Delivery rider')}')">View photo</button>` : '—'}</td></tr>`).join('') || '<tr><td colspan="11">No matching orders or transactions yet.</td></tr>'}</tbody></table></div>`;
+
+  const staffBody = state.staff.length
+    ? `<ul class="owner-staff-list">${state.staff.map(u => `<li><div><b>${esc(u.full_name)}</b><small>@${esc(u.username)} · ${roleName(u.role)}</small></div><span class="pill ${u.active ? '' : 'staff-disabled'}">${u.active ? 'Active' : 'Disabled'}</span></li>`).join('')}</ul>`
+    : '<div class="empty owner-empty">No staff accounts configured.</div>';
+
+  const modBtn = (tab, label) => `<button type="button" class="quiet" onclick="switchTab('${tab}')">${label}</button>`;
+
+  return `${heroHtml}<section class="owner-grid">${
+    ownerModule('kpis', 'KEY METRICS', 'Business snapshot', '', kpisBody)
+    + ownerModule('inventory', 'STOCK CONTROL', 'Inventory snapshot', modBtn('inventory', 'Manage Inventory →'), inventoryBody)
+    + ownerModule('reports', 'SALES ANALYTICS', 'Sales reports', modBtn('reports', 'Open full Sales reports →'), reportsBody, 'report-panel')
+    + ownerModule('orders', 'LIVE OPERATIONS', `Active orders (${state.orders.length})`, modBtn('orders', 'Open Orders queue →'), ordersBody)
+    + ownerModule('transactions', 'PAYMENT &amp; ORDER LEDGER', `Recent transactions (${state.transactions.length})`, modBtn('transactions', 'Open all Transactions →'), transactionsBody, 'owner-span-2')
+    + ownerModule('staff', 'TEAM ACCESS', `Staff &amp; riders (${state.staff.length})`, modBtn('accounts', 'Manage Accounts →'), staffBody, 'owner-span-2')
+  }</section>`;
 }
 
 async function setReportMode(mode) {
@@ -494,7 +631,26 @@ async function exportReport() {
 
 /* ---- Staff Accounts ---- */
 function accountsView() {
-  return `<div class="heading"><div><span class="eyebrow">ACCESS CONTROL</span><h1>Staff accounts</h1></div></div><div class="panel tablewrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Access</th><th></th></tr></thead><tbody>${state.staff.map(u => `<tr><td>${esc(u.full_name)}</td><td>${esc(u.username)}</td><td>${roleName(u.role)}</td><td>${u.active ? 'Active' : 'Disabled'}</td><td><button class="quiet" onclick="toggleUser(${u.user_id},${!u.active})">${u.active ? 'Disable' : 'Enable'}</button> <button class="danger" onclick="removeUser(${u.user_id})">Remove</button></td></tr>`).join('')}</tbody></table></div><form class="panel account-form" onsubmit="addUser(event)"><h2>Add staff account</h2><div class="formgrid"><label>Full name<input id="newname" maxlength="80" required></label><label>Username<input id="newuser" maxlength="40" required></label></div><div class="formgrid"><label>Temporary password<input id="newpass" type="password" minlength="6" required></label><label>Role<select id="newrole"><option value="employee">Employee</option><option value="rider">Delivery Rider</option></select></label></div><p class="error" id="account-error" role="alert"></p><button class="primary">Add account</button></form>`;
+  return `<div class="heading"><div><span class="eyebrow">ACCESS CONTROL</span><h1>Staff accounts</h1></div></div><div class="panel tablewrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Access</th><th></th></tr></thead><tbody>${state.staff.map(u => `<tr><td>${esc(u.full_name)}</td><td>${esc(u.username)}</td><td>${roleName(u.role)}</td><td>${u.active ? 'Active' : 'Disabled'}</td><td><button class="quiet" onclick="editUser(${u.user_id})">Edit</button> <button class="quiet" onclick="toggleUser(${u.user_id},${!u.active})">${u.active ? 'Disable' : 'Enable'}</button> <button class="danger" onclick="removeUser(${u.user_id})">Remove</button></td></tr>`).join('')}</tbody></table></div><form class="panel account-form" onsubmit="addUser(event)"><h2>Add staff account</h2><div class="formgrid"><label>Full name<input id="newname" maxlength="80" required></label><label>Username<input id="newuser" maxlength="40" required></label></div><div class="formgrid"><label>Temporary password<input id="newpass" type="password" minlength="6" required></label><label>Role<select id="newrole"><option value="employee">Employee</option><option value="rider">Delivery Rider</option></select></label></div><p class="error" id="account-error" role="alert"></p><button class="primary">Add account</button></form>`;
+}
+
+async function editUser(id) {
+  const u = state.staff.find(x => x.user_id === id);
+  if (!u) return;
+  const full_name = prompt('Full name', u.full_name);
+  if (full_name === null) return;
+  const username = prompt('Username', u.username);
+  if (username === null) return;
+  if (!full_name.trim() || !username.trim()) return toast('Enter a name and a unique username.');
+  const password = prompt('New password (leave blank to keep current password)', '');
+  const payload = { full_name: full_name.trim(), username: username.trim() };
+  if (password) payload.password = password;
+  try {
+    await api(`/staff/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+    toast('Staff account updated.');
+    await loadDashboardData();
+    render();
+  } catch (ex) { toast(ex.message); }
 }
 
 async function addUser(e) {
@@ -614,7 +770,7 @@ async function resendSms(smsId) {
   if (state.token) {
     try {
       state.user = await api('/auth/me');
-      state.activeTab = state.user.role === 'rider' ? 'deliveries' : 'orders';
+      state.activeTab = tabs[state.user.role][0][0];
       await loadDashboardData();
     } catch {
       state.token = '';
