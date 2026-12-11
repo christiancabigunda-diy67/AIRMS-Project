@@ -6,6 +6,7 @@ use App\Models\Order;
 use App\Models\OrderStatusHistory;
 use App\Models\SmsLog;
 use App\Models\Transaction;
+use App\Models\UserAccount;
 use App\Services\InventoryService;
 use App\Services\SmsService;
 use Illuminate\Http\Request;
@@ -25,8 +26,6 @@ class OrderController extends Controller
         if ($user->role === 'rider') {
             $query->where('fulfillment_type', 'delivery')
                 ->where('assigned_rider_id', $user->user_id);
-        } else {
-            $query->whereDate('created_at', today());
         }
 
         return response()->json($query->get());
@@ -39,7 +38,27 @@ class OrderController extends Controller
         ]);
 
         $order = Order::findOrFail($orderId);
-        $order->assigned_rider_id = $data['assigned_rider_id'] ?? null;
+
+        if ($order->fulfillment_type !== 'delivery') {
+            return response()->json(['message' => 'Riders can only be assigned to delivery orders.'], 422);
+        }
+
+        if (in_array($order->status, ['completed', 'cancelled'], true)) {
+            return response()->json(['message' => 'Cannot reassign rider on a finalized order.'], 422);
+        }
+
+        $riderId = $data['assigned_rider_id'] ?? null;
+        if ($riderId !== null) {
+            $rider = UserAccount::where('user_id', $riderId)
+                ->where('role', 'rider')
+                ->where('active', true)
+                ->first();
+            if (! $rider) {
+                return response()->json(['message' => 'Selected user must be an active delivery rider.'], 422);
+            }
+        }
+
+        $order->assigned_rider_id = $riderId;
         $order->save();
 
         return response()->json($order->load('rider:user_id,full_name'));
@@ -56,8 +75,20 @@ class OrderController extends Controller
         $order = Order::findOrFail($orderId);
         $next = $data['status'];
 
+        if (in_array($order->status, ['completed', 'cancelled'], true)) {
+            return response()->json(['message' => 'Completed or cancelled orders cannot be modified.'], 422);
+        }
+
+        if (($next === 'ready_for_pickup' && $order->fulfillment_type !== 'pickup')
+            || ($next === 'out_for_delivery' && $order->fulfillment_type !== 'delivery')) {
+            return response()->json(['message' => 'Status does not match the order fulfillment type.'], 422);
+        }
+
         if ($user->role === 'rider') {
-            if ($order->assigned_rider_id !== $user->user_id || $order->status !== 'out_for_delivery' || $next !== 'completed') {
+            if ($order->fulfillment_type !== 'delivery'
+                || $order->assigned_rider_id !== $user->user_id
+                || $order->status !== 'out_for_delivery'
+                || $next !== 'completed') {
                 return response()->json(['message' => 'Only the assigned rider can complete this delivery.'], 403);
             }
             if (! $request->hasFile('proof_photo') && ! $order->delivery_proof_image_url) {

@@ -36,6 +36,13 @@ async function api(path, options = {}) {
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!res.ok) {
     const msg = (data && data.message) || (data && data.errors && Object.values(data.errors).flat()[0]) || `Request failed (${res.status})`;
+    if (res.status === 401 && path !== '/auth/login') {
+      stopAutoRefresh();
+      state.token = '';
+      state.user = null;
+      sessionStorage.removeItem('airms-token');
+      render();
+    }
     throw new Error(msg);
   }
   return data;
@@ -61,8 +68,8 @@ function toast(s) {
 
 function nav() {
   $('#topnav').innerHTML = state.user
-    ? `<span class="role-chip">${esc(state.user.full_name)} · ${roleName(state.user.role)}</span><a class="navbtn iconbtn" href="/" target="_blank" rel="noopener" aria-label="Public Storefront" title="Public Storefront"><img class="navicon" src="Design/icons/home.png" alt=""></a><button class="navbtn iconbtn" aria-label="Sign out" title="Sign out" onclick="logout()"><img class="navicon" src="Design/icons/logout.png" alt=""></button>`
-    : `<a class="navbtn iconbtn" href="/" aria-label="Public Storefront" title="Public Storefront"><img class="navicon" src="Design/icons/home.png" alt=""></a>`;
+    ? `<button class="navbtn iconbtn" aria-label="Sign out" title="Sign out" onclick="logout()"><img class="navicon" src="Design/icons/logout.png" alt=""></button>`
+    : '';
 }
 
 function render() {
@@ -79,21 +86,26 @@ function render() {
 
 /* ---- Staff Login ---- */
 function loginView() {
-  return `<section class="login-gate"><div class="login-card-head"><img src="Design/Logo.png" alt="AquaServ logo"><div><small>RESTRICTED ACCESS · AQUASERV STA. MESA</small><h1>Staff Portal Sign In</h1></div></div><div class="panel login-card-body"><form onsubmit="signIn(event)"><label>Username<input id="username" autocomplete="username" required></label><label>Password<input id="password" type="password" autocomplete="current-password" required></label><p id="login-error" class="error" role="alert"></p><button class="primary" style="width:100%;margin-top:.5rem">Sign in to Portal</button></form><details class="demo"><summary>Seeded staff credentials</summary><p>Owner: owner / owner123<br>Employee: employee / staff123<br>Delivery rider: rider / rider123</p></details><div class="login-footer-link"><span>Looking to order or track water?</span><a class="lnk" href="/">Go to Customer Website →</a></div></div></section>`;
+  return `<section class="login-gate"><div class="login-card-head"><img src="Design/Logo.png" alt="AquaServ logo"><div><small>RESTRICTED ACCESS · AQUASERV STA. MESA</small><h1>Staff Portal Sign In</h1></div></div><div class="panel login-card-body"><form onsubmit="signIn(event)"><label>Username or full name<input id="username" autocomplete="username" placeholder="e.g. employee" required></label><label>Password<input id="password" type="password" autocomplete="current-password" required></label><label class="show-pass"><input type="checkbox" onchange="$('#password').type=this.checked?'text':'password'"> Show password</label><p id="login-error" class="error" role="alert"></p><button id="login-btn" class="primary" style="width:100%;margin-top:.5rem">Sign in to Portal</button></form><details class="demo"><summary>Seeded staff credentials</summary><p>Owner: owner / owner123<br>Employee: employee / staff123<br>Delivery rider: rider / rider123</p></details><div class="login-footer-link"><span>Looking to order or track water?</span><a class="lnk" href="/">Go to Customer Website</a></div></div></section>`;
 }
 
 async function signIn(e) {
   e.preventDefault();
   const err = $('#login-error');
+  const btn = $('#login-btn');
   err.textContent = '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Signing in…'; }
   try {
     const res = await api('/auth/login', {
       method: 'POST',
       body: JSON.stringify({
-        username: $('#username').value.trim(),
+        username: $('#username').value.trim().replace(/^@+/, ''),
         password: $('#password').value,
       }),
     });
+    if (!tabs[res.user?.role]) {
+      throw new Error('Unauthorized role for Staff Portal.');
+    }
     state.token = res.token;
     state.user = res.user;
     sessionStorage.setItem('airms-token', res.token);
@@ -101,11 +113,13 @@ async function signIn(e) {
     await loadDashboardData();
     startAutoRefresh();
     render();
-    if (state.user.role !== 'rider' && state.lowAlerts.length) {
+    if (can('view_inventory') && state.lowAlerts.length) {
       toast(`Low stock alert: ${state.lowAlerts.map(a => a.item_type).join(' and ')} need refilling.`);
     }
   } catch (ex) {
     err.textContent = ex.message;
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = 'Sign in to Portal'; }
   }
 }
 
@@ -114,6 +128,15 @@ async function logout() {
   try { await api('/auth/logout', { method: 'POST' }); } catch {}
   state.token = '';
   state.user = null;
+  state.orders = [];
+  state.riders = [];
+  state.transactions = [];
+  state.inventory = [];
+  state.lowAlerts = [];
+  state.sales = null;
+  state.forecasts = [];
+  state.staff = [];
+  state.todayTransactions = [];
   sessionStorage.removeItem('airms-token');
   render();
 }
@@ -124,24 +147,64 @@ const tabs = {
   owner: [['overview', 'Overview'], ['orders', 'Orders'], ['transactions', 'Transactions'], ['inventory', 'Inventory'], ['reports', 'Sales reports'], ['accounts', 'Staff accounts']],
 };
 
+const ROLE_PERMS = {
+  owner: [
+    'manage_orders', 'assign_rider', 'override_delivery', 'resend_sms',
+    'view_transactions', 'view_inventory', 'adjust_inventory', 'update_threshold',
+    'view_reports', 'export_reports', 'manage_forecast', 'manage_staff',
+  ],
+  employee: [
+    'manage_orders', 'assign_rider', 'resend_sms',
+    'view_transactions', 'view_inventory', 'adjust_inventory',
+  ],
+  rider: [
+    'complete_delivery',
+  ],
+};
+
+const TAB_PERMS = {
+  overview: 'view_reports',
+  orders: 'manage_orders',
+  deliveries: 'complete_delivery',
+  transactions: 'view_transactions',
+  inventory: 'view_inventory',
+  reports: 'view_reports',
+  accounts: 'manage_staff',
+};
+
+const can = perm => !!state.user && (ROLE_PERMS[state.user.role] || []).includes(perm);
+const canAccessTab = tab => !!state.user && (tabs[state.user.role] || []).some(([id]) => id === tab) && (!TAB_PERMS[tab] || can(TAB_PERMS[tab]));
+const requirePerm = (perm, msg = 'Forbidden for your role.') => {
+  if (can(perm)) return true;
+  toast(msg);
+  return false;
+};
+const forbiddenPanel = () => '<div class="panel empty">You do not have permission to view this section.</div>';
+
 async function loadDashboardData() {
   if (!state.user) return;
   const jobs = [api('/orders').then(d => { state.orders = d; })];
-  if (state.user.role !== 'rider') {
+  if (can('assign_rider')) {
     jobs.push(api('/riders').then(d => { state.riders = d; }));
+  }
+  if (can('view_inventory')) {
     jobs.push(api('/inventory').then(d => { state.inventory = d.items; state.lowAlerts = d.low_stock_alerts || []; }));
+  }
+  if (can('view_transactions')) {
     jobs.push(api(`/transactions?scope=${state.txnScope}&date=${state.txnDate}&search=${encodeURIComponent(state.txnSearch)}`).then(d => {
       state.transactions = d;
       if (state.txnScope === 'today' && !state.txnSearch) state.todayTransactions = d;
     }));
   }
-  if (state.user.role === 'owner') {
+  if (can('view_reports')) {
     jobs.push(api(`/reports/sales?mode=${state.reportMode}&date=${state.reportDate}`).then(d => { state.sales = d; }));
     jobs.push(api('/reports/forecast').then(d => { state.forecasts = d; }));
-    jobs.push(api('/staff').then(d => { state.staff = d; }));
     if (state.txnScope !== 'today' || state.txnSearch) {
       jobs.push(api('/transactions?scope=today').then(d => { state.todayTransactions = d; }));
     }
+  }
+  if (can('manage_staff')) {
+    jobs.push(api('/staff').then(d => { state.staff = d; }));
   }
   await Promise.all(jobs);
 }
@@ -149,7 +212,7 @@ async function loadDashboardData() {
 function startAutoRefresh() {
   stopAutoRefresh();
   window.airmsPoll = setInterval(async () => {
-    if (!state.user || $('#sheet-root') || $('#photo-root')) return;
+    if (!state.user || $('#sheet-root') || $('#photo-root') || $('#staff-edit-root')) return;
     if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
     try {
       await loadDashboardData();
@@ -166,18 +229,23 @@ function stopAutoRefresh() {
 }
 
 async function switchTab(tab) {
+  if (!canAccessTab(tab)) {
+    toast('Access denied for your role.');
+    return;
+  }
   state.activeTab = tab;
   try { await loadDashboardData(); } catch (ex) { toast(ex.message); }
   render();
 }
 
 function dashboard() {
-  const items = tabs[state.user.role];
-  if (!items.some(x => x[0] === state.activeTab)) state.activeTab = items[0][0];
-  return `<section class="dashboard ${state.user.role === 'rider' ? 'rider-mode' : ''}"><aside class="dashnav"><span class="eyebrow">${roleName(state.user.role).toUpperCase()}</span>${items.map(([id, label]) => `<button class="tab ${state.activeTab === id ? 'selected' : ''}" onclick="switchTab('${id}')">${label}${id === 'orders' ? `<span>${state.orders.length}</span>` : ''}${id === 'inventory' && state.user.role !== 'rider' && state.lowAlerts.length ? `<span class="badge-alert">${state.lowAlerts.length}</span>` : ''}</button>`).join('')}</aside><div class="dashcontent">${stockBanner()}${tabContent()}</div></section>`;
+  const items = tabs[state.user.role] || [];
+  if (!canAccessTab(state.activeTab)) state.activeTab = items[0]?.[0] || '';
+  return `<section class="dashboard ${state.user.role === 'rider' ? 'rider-mode' : ''}"><aside class="dashnav"><span class="eyebrow">${roleName(state.user.role).toUpperCase()}</span>${items.map(([id, label]) => `<button class="tab ${state.activeTab === id ? 'selected' : ''}" onclick="switchTab('${id}')">${label}${id === 'orders' ? `<span>${state.orders.length}</span>` : ''}${id === 'inventory' && can('view_inventory') && state.lowAlerts.length ? `<span class="badge-alert">${state.lowAlerts.length}</span>` : ''}</button>`).join('')}</aside><div class="dashcontent">${stockBanner()}${tabContent()}</div></section>`;
 }
 
 function tabContent() {
+  if (!canAccessTab(state.activeTab)) return forbiddenPanel();
   return ({
     overview: ownerOverviewView,
     orders: ordersView,
@@ -186,53 +254,64 @@ function tabContent() {
     inventory: inventoryView,
     reports: reportsView,
     accounts: accountsView,
-  })[state.activeTab]?.() || '';
+  })[state.activeTab]?.() || forbiddenPanel();
 }
 
 function ordersView() {
+  if (!can('manage_orders')) return forbiddenPanel();
   return `<div class="heading"><div><span class="eyebrow">ORDER MANAGEMENT</span><h1>Order queue</h1><p class="today-line"><span>Today · ${dateText(new Date())}</span><i>Auto-syncs with customer orders · Previous days are in Transactions.</i></p></div><div class="clock-pill"><span>LOCAL TIME</span><b id="live-clock">${clockText()}</b></div></div>${state.orders.length ? `<div class="order-list">${state.orders.map(orderCard).join('')}</div>` : '<div class="panel empty">No active orders today. New customer orders will appear here automatically.</div>'}`;
 }
 
 function deliveriesView() {
+  if (!can('complete_delivery')) return forbiddenPanel();
   return `<div class="heading rider-heading"><div><span class="eyebrow">YOUR ROUTE</span><h1>My Deliveries</h1><p class="hint">${esc(state.user.full_name)} · ${state.orders.length} active task${state.orders.length === 1 ? '' : 's'}</p></div><span class="pill">${state.orders.length} assigned</span></div>${state.orders.length ? `<div class="order-list">${state.orders.map(orderCard).join('')}</div>` : '<div class="panel empty">No deliveries assigned to you.</div>'}`;
 }
 
 function orderCard(o) {
-  const canManage = state.user.role === 'owner' || state.user.role === 'employee';
+  const canManage = can('manage_orders');
   const riderMode = state.user.role === 'rider';
-  return `<article class="panel order ${riderMode ? 'rider-order' : ''}"><div class="order-top"><div class="order-identity"><span class="tracking-chip">${esc(o.tracking_id)}</span><small>${dateText(o.created_at)} · ${time12(o.created_at)}</small></div><span class="status ${statusClass(o.status)}">${statusLabel(o.status)}</span></div><div class="order-person"><b>${esc(o.customer_name)}</b><a href="tel:${esc(o.customer_contact_number)}">${esc(o.customer_contact_number)}</a>${o.fulfillment_type === 'delivery' ? `<p class="delivery-address"><small>DELIVERY ADDRESS</small><b>${esc(o.customer_address)}</b></p>` : ''}</div><div class="order-info"><span class="order-item">${o.quantity} × ${esc(o.container_size)}</span><span class="fulfillment-pill ${o.fulfillment_type}">${o.fulfillment_type === 'delivery' ? 'Delivery' : 'Pickup'}</span><span class="payment-pill">${o.payment_method === 'gcash' ? 'GCash' : 'Cash'}</span><b class="order-total">${money(o.total_price)}</b></div>${o.fulfillment_type === 'delivery' && canManage ? `<label>Assign rider<select onchange="assignRider(${o.order_id}, this.value)"><option value="">Unassigned</option>${state.riders.map(r => `<option value="${r.user_id}" ${o.assigned_rider_id === r.user_id ? 'selected' : ''}>${esc(r.full_name)}</option>`).join('')}</select></label>` : ''}${smsLine(o)}<div class="actions">${canManage ? orderActions(o) : riderActions(o)}</div></article>`;
+  return `<article class="panel order ${riderMode ? 'rider-order' : ''}"><div class="order-top"><div class="order-identity"><span class="tracking-chip">${esc(o.tracking_id)}</span><small>${dateText(o.created_at)} · ${time12(o.created_at)}</small></div><span class="status ${statusClass(o.status)}">${statusLabel(o.status)}</span></div><div class="order-person"><b>${esc(o.customer_name)}</b><a href="tel:${esc(o.customer_contact_number)}">${esc(o.customer_contact_number)}</a>${o.fulfillment_type === 'delivery' ? `<p class="delivery-address"><small>DELIVERY ADDRESS</small><b>${esc(o.customer_address)}</b></p>` : ''}</div><div class="order-info"><span class="order-item">${o.quantity} × ${esc(o.container_size)}</span><span class="fulfillment-pill ${o.fulfillment_type}">${o.fulfillment_type === 'delivery' ? 'Delivery' : 'Pickup'}</span><span class="payment-pill">${o.payment_method === 'gcash' ? 'GCash' : 'Cash'}</span><b class="order-total">${money(o.total_price)}</b></div>${o.fulfillment_type === 'delivery' && can('assign_rider') ? `<label>Assign rider<select onchange="assignRider(${o.order_id}, this.value)"><option value="">Unassigned</option>${state.riders.map(r => `<option value="${r.user_id}" ${o.assigned_rider_id === r.user_id ? 'selected' : ''}>${esc(r.full_name)}</option>`).join('')}</select></label>` : ''}${smsLine(o)}<div class="actions">${canManage ? orderActions(o) : riderActions(o)}</div></article>`;
 }
 
 function orderActions(o) {
+  if (!can('manage_orders')) return '';
   const cancelBtn = ['pending', 'preparing'].includes(o.status) ? ` <button class="danger" onclick="changeStatus(${o.order_id},'cancelled')">Cancel</button>` : '';
   if (o.status === 'pending') return `<button class="primary small" onclick="changeStatus(${o.order_id},'preparing')">Accept · Preparing</button>${cancelBtn}`;
   if (o.status === 'preparing') return `<button class="primary small" onclick="changeStatus(${o.order_id},'${o.fulfillment_type === 'delivery' ? 'out_for_delivery' : 'ready_for_pickup'}')">${o.fulfillment_type === 'delivery' ? 'Send out for delivery' : 'Ready for pickup'}</button>${cancelBtn}`;
   if (o.status === 'ready_for_pickup') return `<button class="primary small" onclick="changeStatus(${o.order_id},'completed')">Complete pickup</button>`;
-  if (o.status === 'out_for_delivery') return state.user.role === 'owner' ? `<button class="primary small" onclick="changeStatus(${o.order_id},'completed')">Admin override · Complete</button>` : '<span class="hint">Assigned rider completes this delivery.</span>';
+  if (o.status === 'out_for_delivery') return can('override_delivery') ? `<button class="primary small" onclick="changeStatus(${o.order_id},'completed')">Admin override · Complete</button>` : '<span class="hint">Assigned rider completes this delivery.</span>';
   return '';
 }
 
 function riderActions(o) {
+  if (!can('complete_delivery')) return '';
   return o.status === 'out_for_delivery' && o.assigned_rider_id === state.user.user_id
     ? `<button class="primary complete-delivery" onclick="openProof(${o.order_id})">Complete delivery</button>`
     : '<span class="hint">Awaiting dispatch.</span>';
 }
 
 async function assignRider(orderId, riderId) {
+  if (!requirePerm('assign_rider')) return;
   try {
     await api(`/orders/${orderId}/assign-rider`, {
       method: 'PATCH',
       body: JSON.stringify({ assigned_rider_id: riderId ? Number(riderId) : null }),
     });
     toast('Rider assignment saved.');
-    await loadDashboardData();
-    render();
   } catch (ex) {
     toast(ex.message);
+  } finally {
+    await loadDashboardData().catch(() => {});
+    render();
   }
 }
 
 async function changeStatus(orderId, status, proofFile = null) {
+  if (proofFile || state.user?.role === 'rider') {
+    if (!requirePerm('complete_delivery')) return;
+  } else if (!requirePerm('manage_orders')) {
+    return;
+  }
   try {
     if (proofFile) {
       const body = new FormData();
@@ -253,10 +332,12 @@ async function changeStatus(orderId, status, proofFile = null) {
 
 /* ---- Transactions ---- */
 function transactionsView() {
+  if (!can('view_transactions')) return forbiddenPanel();
   return `<div class="heading"><div><span class="eyebrow">PAYMENT RECORDS</span><h1>Transactions</h1></div></div><div class="panel transaction-tools"><div class="quick-filters"><button class="filter-chip ${state.txnScope === 'today' ? 'active' : ''}" onclick="setTxnFilter('today')">Orders Today</button><button class="filter-chip ${state.txnScope === 'archive' ? 'active' : ''}" onclick="setTxnFilter('archive')">All Archived Orders</button></div><div class="transaction-search"><label>Specific date<input type="date" value="${state.txnDate}" onchange="state.txnDate=this.value;setTxnFilter('date')"></label><form onsubmit="event.preventDefault();state.txnSearch=$('#txn-search').value;loadDashboardData().then(render)"><label>Tracking number or customer<input id="txn-search" value="${esc(state.txnSearch)}" placeholder="Search orders"></label><button class="primary small">Search</button></form></div></div><div class="panel tablewrap"><table><thead><tr><th>Date</th><th>Time</th><th>Tracking number</th><th>Customer</th><th>Fulfillment</th><th>Order items</th><th>Payment</th><th>Total</th><th>Status</th><th>Processed by</th><th>Delivery proof</th></tr></thead><tbody>${state.transactions.map(o => `<tr><td>${dateText(o.created_at)}</td><td>${time12(o.created_at)}</td><td><span class="tracking-chip">${esc(o.tracking_id)}</span></td><td>${esc(o.customer_name)}</td><td>${o.fulfillment_type === 'delivery' ? 'Delivery' : 'Pickup'}</td><td>${o.quantity} × ${esc(o.container_size)}</td><td>${o.payment_method === 'gcash' ? 'GCash' : 'Cash'}</td><td>${money(o.total_price)}</td><td><span class="status ${statusClass(o.status)}">${statusLabel(o.status)}</span></td><td>${esc(o.transaction?.processor?.full_name || '—')}</td><td>${o.delivery_proof_image_url ? `<button class="quiet view-proof" onclick="viewProof('${esc(o.tracking_id)}','${esc(o.delivery_proof_image_url)}','${esc(o.customer_name)}','${esc(o.rider?.full_name || 'Delivery rider')}')">View photo</button>` : '—'}</td></tr>`).join('') || '<tr><td colspan="11">No matching orders for this filter.</td></tr>'}</tbody></table></div>`;
 }
 
 async function setTxnFilter(scope) {
+  if (!requirePerm('view_transactions')) return;
   state.txnScope = scope;
   await loadDashboardData();
   render();
@@ -276,16 +357,18 @@ function stockMeter(filled) {
 }
 
 function inventoryView() {
+  if (!can('view_inventory')) return forbiddenPanel();
   return `<div class="heading"><div><span class="eyebrow">STOCK CONTROL</span><h1>Inventory</h1></div></div><div class="inventory-grid">${SIZES.map(size => {
     const filled = state.inventory.find(i => i.item_type === size && i.stock_state === 'filled');
     const empty = state.inventory.find(i => i.item_type === size && i.stock_state === 'empty');
     if (!filled || !empty) return '';
     const low = filled.quantity_on_hand <= filled.low_stock_threshold;
-    return `<article class="panel stock"><h2>${size}</h2><span class="${low ? 'low' : 'pill'}">${filled.quantity_on_hand === 0 ? 'Out of stock' : low ? 'Low stock' : 'In stock'} · threshold ${filled.low_stock_threshold}</span>${stockMeter(filled)}<div class="stock-count"><div><small>Filled containers</small><b>${filled.quantity_on_hand}</b></div><div><small>Empty containers</small><b>${empty.quantity_on_hand}</b></div></div><div class="actions"><button class="quiet" onclick="adjustStock(${filled.item_id},-1)">− filled</button><button class="quiet" onclick="adjustStock(${filled.item_id},1)">+ filled</button><button class="quiet" onclick="adjustStock(${empty.item_id},-1)">− empty</button><button class="quiet" onclick="adjustStock(${empty.item_id},1)">+ empty</button></div>${state.user.role === 'owner' ? `<label class="threshold">Low-stock threshold<span><input type="number" min="0" max="999" value="${filled.low_stock_threshold}" onchange="setThreshold(${filled.item_id},this.value)"><small>filled containers</small></span></label>` : `<p class="hint">Low-stock threshold: ${filled.low_stock_threshold} (set by Owner)</p>`}</article>`;
+    return `<article class="panel stock"><h2>${size}</h2><span class="${low ? 'low' : 'pill'}">${filled.quantity_on_hand === 0 ? 'Out of stock' : low ? 'Low stock' : 'In stock'} · threshold ${filled.low_stock_threshold}</span>${stockMeter(filled)}<div class="stock-count"><div><small>Filled containers</small><b>${filled.quantity_on_hand}</b></div><div><small>Empty containers</small><b>${empty.quantity_on_hand}</b></div></div>${can('adjust_inventory') ? `<div class="actions"><button class="quiet" onclick="adjustStock(${filled.item_id},-1)">− filled</button><button class="quiet" onclick="adjustStock(${filled.item_id},1)">+ filled</button><button class="quiet" onclick="adjustStock(${filled.item_id},5)">+5 filled</button><button class="quiet" onclick="adjustStock(${empty.item_id},-1)">− empty</button><button class="quiet" onclick="adjustStock(${empty.item_id},1)">+ empty</button><button class="quiet" onclick="adjustStock(${empty.item_id},5)">+5 empty</button></div>` : ''}${can('update_threshold') ? `<label class="threshold">Low-stock threshold<span><input type="number" min="0" max="999" value="${filled.low_stock_threshold}" onchange="setThreshold(${filled.item_id},this.value)"><small>filled containers</small></span></label>` : `<p class="hint">Low-stock threshold: ${filled.low_stock_threshold} (set by Owner)</p>`}</article>`;
   }).join('')}</div>`;
 }
 
 async function adjustStock(itemId, delta) {
+  if (!requirePerm('adjust_inventory')) return;
   try {
     await api(`/inventory/${itemId}/adjust`, { method: 'PATCH', body: JSON.stringify({ delta }) });
     await loadDashboardData();
@@ -294,6 +377,7 @@ async function adjustStock(itemId, delta) {
 }
 
 async function setThreshold(itemId, val) {
+  if (!requirePerm('update_threshold')) return;
   const n = Number(val);
   if (!Number.isInteger(n) || n < 0 || n > 999) return toast('Enter a whole number from 0 to 999.');
   try {
@@ -306,7 +390,7 @@ async function setThreshold(itemId, val) {
 
 function stockBanner() {
   const low = lowItems();
-  if (state.user.role === 'rider' || !low.length) return '';
+  if (!can('view_inventory') || !low.length) return '';
   const out = low.some(a => a.quantity_on_hand === 0);
   return `<div class="stock-alert ${out ? 'critical' : ''}" role="alert"><div><b>${out ? 'Out of stock' : 'Low stock alert'}</b><span>${low.map(a => `${esc(a.item_type)}: ${a.quantity_on_hand} filled left (threshold ${a.low_stock_threshold})`).join(' · ')}</span></div>${state.activeTab === 'inventory' ? '' : `<button class="primary small" onclick="switchTab('inventory')">Open inventory</button>`}</div>`;
 }
@@ -351,6 +435,7 @@ function reportChart(bins) {
 }
 
 function reportsView() {
+  if (!can('view_reports')) return forbiddenPanel();
   const s = state.sales?.summary || { revenue: 0, completed_orders: 0, round_gallons: 0, slim_gallons: 0, cash_orders: 0, gcash_orders: 0 };
   const bins = reportBuckets(state.sales?.orders || []);
   const charts = reportChart(bins);
@@ -379,6 +464,7 @@ function toggleAllOwnerModules() {
 }
 
 function ownerOverviewView() {
+  if (!can('view_reports')) return forbiddenPanel();
   const s = state.sales?.summary || { revenue: 0, completed_orders: 0, round_gallons: 0, slim_gallons: 0, cash_orders: 0, gcash_orders: 0, all_time_revenue: 0 };
   const periodOrders = state.sales?.orders || [];
   const bins = reportBuckets(periodOrders);
@@ -399,7 +485,7 @@ function ownerOverviewView() {
   const pickupPct = mixTotal ? Math.round(pickupCount / mixTotal * 100) : 0;
   const deliveryPct = mixTotal ? 100 - pickupPct : 0;
 
-  const heroHtml = `<section class="owner-hero"><div class="hero-copy"><span class="eyebrow" style="color:#8fe9ed">OWNER COMMAND CENTER · AQUASERV STA. MESA</span><h1>Full station overview,<br><em>ready to analyze.</em></h1><p>Live customer orders, payment records, sales analytics, container stock, and team access.</p><div class="owner-hero-badges"><span class="hero-badge">${state.orders.length} active order${state.orders.length === 1 ? '' : 's'}</span><span class="hero-badge">${todayOrders.length} placed today</span><span class="hero-badge">${low.length ? `${low.length} low-stock alert${low.length === 1 ? '' : 's'}` : 'Stock levels healthy'}</span></div></div><div class="owner-hero-side"><div class="clock-pill"><span>LOCAL TIME · ${dateText(new Date()).toUpperCase()}</span><b id="live-clock">${clockText()}</b></div><div class="owner-hero-stat"><small>Today’s completed sales</small><b>${money(todaySales)}</b><span>${todayCompleted.length} completed · All-time ${money(allTimeRevenue)}</span></div><div class="owner-hero-actions"><button type="button" class="primary small" onclick="exportReport()">Export CSV</button><button type="button" class="quiet" onclick="window.print()">Print / PDF</button><button type="button" class="quiet" onclick="toggleAllOwnerModules()">${allCollapsed ? 'Expand all' : 'Collapse all'}</button></div></div></section>`;
+  const heroHtml = `<section class="owner-hero"><div class="hero-copy"><span class="eyebrow" style="color:#8fe9ed">OWNER COMMAND CENTER · AQUASERV STA. MESA</span><h1>Full station overview,<br><em>ready to analyze.</em></h1><p>Live customer orders, payment records, sales analytics, container stock, and team access.</p></div><div class="owner-hero-side"><div class="clock-pill"><span>LOCAL TIME · ${dateText(new Date()).toUpperCase()}</span><b id="live-clock">${clockText()}</b></div><div class="owner-hero-stat"><small>Today’s completed sales</small><b>${money(todaySales)}</b><span>${todayCompleted.length} completed · All-time ${money(allTimeRevenue)}</span></div><div class="owner-hero-actions"><button type="button" class="primary small" onclick="exportReport()">Export CSV</button><button type="button" class="quiet" onclick="window.print()">Print / PDF</button><button type="button" class="quiet" onclick="toggleAllOwnerModules()">${allCollapsed ? 'Expand all' : 'Collapse all'}</button></div></div></section>`;
 
   const kpisBody = `<div class="owner-kpis"><article class="panel"><small>Period revenue</small><b>${money(s.revenue)}</b><span class="kpi-sub">${s.round_gallons} Round · ${s.slim_gallons} Slim gal</span></article><article class="panel"><small>Active order queue</small><b>${state.orders.length}</b><span class="kpi-sub">${pendingCount} pending · ${outCount} out for delivery</span></article><article class="panel"><small>Cash vs GCash</small><b>${money(cashTotal)} / ${money(gcashTotal)}</b><span class="kpi-sub">${s.cash_orders} cash · ${s.gcash_orders} GCash</span></article><article class="panel"><small>Pickup vs Delivery</small><b>${pickupCount} / ${deliveryCount}</b><span class="kpi-sub">${pickupPct}% pickup · ${deliveryPct}% delivery</span></article></div>`;
 
@@ -428,22 +514,26 @@ function ownerOverviewView() {
 
   return `${heroHtml}<section class="owner-grid">${
     ownerModule('kpis', 'KEY METRICS', 'Business snapshot', '', kpisBody)
-    + ownerModule('inventory', 'STOCK CONTROL', 'Inventory snapshot', modBtn('inventory', 'Manage Inventory →'), inventoryBody)
-    + ownerModule('reports', 'SALES ANALYTICS', 'Sales reports', modBtn('reports', 'Open full Sales reports →'), reportsBody, 'report-panel')
-    + ownerModule('orders', 'LIVE OPERATIONS', `Active orders (${state.orders.length})`, modBtn('orders', 'Open Orders queue →'), ordersBody)
-    + ownerModule('transactions', 'PAYMENT &amp; ORDER LEDGER', `Recent transactions (${state.transactions.length})`, modBtn('transactions', 'Open all Transactions →'), transactionsBody, 'owner-span-2')
-    + ownerModule('staff', 'TEAM ACCESS', `Staff &amp; riders (${state.staff.length})`, modBtn('accounts', 'Manage Accounts →'), staffBody, 'owner-span-2')
+    + ownerModule('inventory', 'STOCK CONTROL', 'Inventory snapshot', modBtn('inventory', 'Manage Inventory'), inventoryBody)
+    + ownerModule('reports', 'SALES ANALYTICS', 'Sales reports', modBtn('reports', 'Open full Sales reports'), reportsBody, 'report-panel')
+    + ownerModule('orders', 'LIVE OPERATIONS', `Active orders (${state.orders.length})`, modBtn('orders', 'Open Orders queue'), ordersBody)
+    + ownerModule('transactions', 'PAYMENT &amp; ORDER LEDGER', `Recent transactions (${state.transactions.length})`, modBtn('transactions', 'Open all Transactions'), transactionsBody, 'owner-span-2')
+    + ownerModule('staff', 'TEAM ACCESS', `Staff &amp; riders (${state.staff.length})`, modBtn('accounts', 'Manage Accounts'), staffBody, 'owner-span-2')
   }</section>`;
 }
 
-async function setReportMode(mode) { state.reportMode = mode; await loadDashboardData(); render(); }
+async function setReportMode(mode) { if (!requirePerm('view_reports')) return; state.reportMode = mode; await loadDashboardData(); render(); }
 async function runForecast() {
+  if (!requirePerm('manage_forecast')) return;
   try { state.forecasts = await api('/reports/forecast/run', { method: 'POST' }); toast('Demand forecast updated.'); render(); }
   catch (ex) { toast(ex.message); }
 }
 async function exportReport() {
+  if (!requirePerm('export_reports')) return;
   try {
     const res = await fetch(`/api/reports/export?mode=${state.reportMode}&date=${state.reportDate}`, { headers: { Authorization: `Bearer ${state.token}` } });
+    if (res.status === 401) { logout(); return; }
+    if (!res.ok) throw new Error('Export failed.');
     const blob = await res.blob();
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -455,37 +545,70 @@ async function exportReport() {
 
 /* ---- Staff Accounts ---- */
 function accountsView() {
-  return `<div class="heading"><div><span class="eyebrow">ACCESS CONTROL</span><h1>Staff accounts</h1></div></div><div class="panel tablewrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Access</th><th></th></tr></thead><tbody>${state.staff.map(u => `<tr><td>${esc(u.full_name)}</td><td>${esc(u.username)}</td><td>${roleName(u.role)}</td><td>${u.active ? 'Active' : 'Disabled'}</td><td><button class="quiet" onclick="editUser(${u.user_id})">Edit</button> <button class="quiet" onclick="toggleUser(${u.user_id},${!u.active})">${u.active ? 'Disable' : 'Enable'}</button> <button class="danger" onclick="removeUser(${u.user_id})">Remove</button></td></tr>`).join('')}</tbody></table></div><form class="panel account-form" onsubmit="addUser(event)"><h2>Add staff account</h2><div class="formgrid"><label>Full name<input id="newname" maxlength="80" required></label><label>Username<input id="newuser" maxlength="40" required></label></div><div class="formgrid"><label>Temporary password<input id="newpass" type="password" minlength="6" required></label><label>Role<select id="newrole"><option value="employee">Employee</option><option value="rider">Delivery Rider</option></select></label></div><p class="error" id="account-error" role="alert"></p><button class="primary">Add account</button></form>`;
+  if (!can('manage_staff')) return forbiddenPanel();
+  const meId = state.user?.user_id;
+  return `<div class="heading"><div><span class="eyebrow">ACCESS CONTROL</span><h1>Staff accounts</h1></div></div><div class="panel tablewrap"><table><thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Contact</th><th>Access</th><th></th></tr></thead><tbody>${state.staff.map(u => `<tr><td>${esc(u.full_name)}${u.user_id === meId ? ' <small class="hint">(You)</small>' : ''}</td><td>${esc(u.username)}</td><td>${roleName(u.role)}</td><td>${esc(u.contact_number || '—')}</td><td>${u.active ? 'Active' : 'Disabled'}</td><td><button class="quiet" onclick="editUser(${u.user_id})">Edit</button>${u.user_id === meId ? '' : ` <button class="quiet" onclick="toggleUser(${u.user_id},${!u.active})">${u.active ? 'Disable' : 'Enable'}</button> <button class="danger" onclick="removeUser(${u.user_id})">Remove</button>`}</td></tr>`).join('')}</tbody></table></div><form class="panel account-form" onsubmit="addUser(event)"><h2>Add staff account</h2><div class="formgrid"><label>Full name<input id="newname" maxlength="80" required></label><label>Username<input id="newuser" maxlength="40" required></label></div><div class="formgrid"><label>Temporary password <small>(min. 6 characters)</small><input id="newpass" type="password" minlength="6" required></label><label>Role<select id="newrole"><option value="employee">Employee</option><option value="rider">Delivery Rider</option><option value="owner">Owner</option></select></label></div><label>Contact number <small>(optional)</small><input id="newcontact" maxlength="20" placeholder="09XX XXX XXXX"></label><label class="show-pass"><input type="checkbox" onchange="$('#newpass').type=this.checked?'text':'password'"> Show password</label><p class="error" id="account-error" role="alert"></p><button class="primary">Add account</button></form>`;
 }
 
-async function editUser(id) {
+function closeEditStaff() { const r = $('#staff-edit-root'); if (r) r.remove(); }
+
+function editUser(id) {
+  if (!requirePerm('manage_staff')) return;
   const u = state.staff.find(x => x.user_id === id);
   if (!u) return;
-  const full_name = prompt('Full name', u.full_name); if (full_name === null) return;
-  const username = prompt('Username', u.username); if (username === null) return;
-  if (!full_name.trim() || !username.trim()) return toast('Enter a name and a unique username.');
-  const password = prompt('New password (leave blank to keep current password)', '');
-  const payload = { full_name: full_name.trim(), username: username.trim() };
+  const isSelf = state.user?.user_id === u.user_id;
+  let r = $('#staff-edit-root');
+  if (!r) { r = document.createElement('div'); r.id = 'staff-edit-root'; document.body.append(r); }
+  r.innerHTML = `<div class="sheet-backdrop" onclick="closeEditStaff()"></div><form class="photo-modal" role="dialog" aria-modal="true" onsubmit="saveEditUser(event, ${u.user_id})"><div class="photo-head"><div><h2>Edit staff account</h2><span class="hint">@${esc(u.username)}</span></div><button type="button" class="quiet" onclick="closeEditStaff()">✕</button></div><label>Full name<input id="edit-fullname" maxlength="80" value="${esc(u.full_name)}" required></label><div class="formgrid"><label>Username<input id="edit-username" maxlength="40" value="${esc(u.username)}" required></label><label>Role<select id="edit-role" ${isSelf ? 'disabled' : ''}><option value="employee" ${u.role === 'employee' ? 'selected' : ''}>Employee</option><option value="rider" ${u.role === 'rider' ? 'selected' : ''}>Delivery Rider</option><option value="owner" ${u.role === 'owner' ? 'selected' : ''}>Owner</option></select></label></div><label>Contact number <small>(optional)</small><input id="edit-contact" maxlength="20" value="${esc(u.contact_number || '')}" placeholder="09XX XXX XXXX"></label><label>New password <small>(leave blank to keep current)</small><input id="edit-pass" type="password" minlength="6" autocomplete="new-password"></label><label class="show-pass"><input type="checkbox" onchange="$('#edit-pass').type=this.checked?'text':'password'"> Show password</label><p class="error" id="edit-staff-error" role="alert"></p><div class="actions"><button type="submit" class="primary">Save changes</button><button type="button" class="quiet" onclick="closeEditStaff()">Cancel</button></div></form>`;
+}
+
+async function saveEditUser(e, id) {
+  e.preventDefault();
+  if (!requirePerm('manage_staff')) return;
+  const err = $('#edit-staff-error');
+  err.textContent = '';
+  const full_name = $('#edit-fullname').value.trim();
+  const username = $('#edit-username').value.trim().replace(/^@+/, '');
+  const contact_number = $('#edit-contact').value.trim();
+  const password = $('#edit-pass').value;
+  if (!full_name || !username) { err.textContent = 'Enter a name and username.'; return; }
+  if (password && password.length < 6) { err.textContent = 'Password must be at least 6 characters.'; return; }
+  const payload = { full_name, username, contact_number: contact_number || null };
+  const roleSel = $('#edit-role');
+  if (roleSel && !roleSel.disabled) payload.role = roleSel.value;
   if (password) payload.password = password;
-  try { await api(`/staff/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }); toast('Staff account updated.'); await loadDashboardData(); render(); }
-  catch (ex) { toast(ex.message); }
+  try {
+    await api(`/staff/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+    closeEditStaff();
+    toast('Staff account updated.');
+    await loadDashboardData();
+    render();
+  } catch (ex) {
+    err.textContent = ex.message;
+  }
 }
 
 async function addUser(e) {
   e.preventDefault();
+  if (!requirePerm('manage_staff')) return;
   $('#account-error').textContent = '';
+  const contact = $('#newcontact')?.value.trim();
   try {
-    await api('/staff', { method: 'POST', body: JSON.stringify({ full_name: $('#newname').value.trim(), username: $('#newuser').value.trim(), password: $('#newpass').value, role: $('#newrole').value }) });
+    await api('/staff', { method: 'POST', body: JSON.stringify({ full_name: $('#newname').value.trim(), username: $('#newuser').value.trim().replace(/^@+/, ''), password: $('#newpass').value, role: $('#newrole').value, contact_number: contact || null }) });
     toast('Staff account added.'); await loadDashboardData(); render();
   } catch (ex) { $('#account-error').textContent = ex.message; }
 }
 
 async function toggleUser(id, active) {
+  if (!requirePerm('manage_staff')) return;
   try { await api(`/staff/${id}`, { method: 'PATCH', body: JSON.stringify({ active }) }); await loadDashboardData(); render(); }
   catch (ex) { toast(ex.message); }
 }
 
 async function removeUser(id) {
+  if (!requirePerm('manage_staff')) return;
+  const u = state.staff.find(x => x.user_id === id);
+  if (u && !confirm(`Remove staff account "${u.full_name}" (@${u.username})?`)) return;
   try { await api(`/staff/${id}`, { method: 'DELETE' }); await loadDashboardData(); render(); }
   catch (ex) { toast(ex.message); }
 }
@@ -507,7 +630,11 @@ function compressImageFile(file, max = 1024, q = 0.72) {
   });
 }
 
-function openProof(orderId) { sheet = { id: orderId, file: null, preview: '', busy: false }; drawSheet(); }
+function openProof(orderId) {
+  if (!requirePerm('complete_delivery')) return;
+  sheet = { id: orderId, file: null, preview: '', busy: false };
+  drawSheet();
+}
 function closeProof() { const r = $('#sheet-root'); sheet = null; if (r) r.remove(); }
 
 function drawSheet() {
@@ -541,12 +668,13 @@ function closePhoto() { const r = $('#photo-root'); if (r) r.remove(); }
 
 /* ---- SMS Line ---- */
 function smsLine(o) {
-  if (state.user?.role === 'rider' || !o.sms_logs?.length) return '';
+  if (!can('manage_orders') || !o.sms_logs?.length) return '';
   const n = o.sms_logs[0];
-  return `<p class="sms-line ${n.delivery_status}"><span>SMS · ${n.trigger_status === 'pending' ? 'Order placed' : statusLabel(n.trigger_status)} · ${n.delivery_status}</span>${n.delivery_status === 'failed' ? ` <button type="button" class="lnk" onclick="resendSms(${n.sms_id})">Resend</button>` : ''}</p>`;
+  return `<p class="sms-line ${n.delivery_status}"><span>SMS · ${n.trigger_status === 'pending' ? 'Order placed' : statusLabel(n.trigger_status)} · ${n.delivery_status}</span>${n.delivery_status === 'failed' && can('resend_sms') ? ` <button type="button" class="lnk" onclick="resendSms(${n.sms_id})">Resend</button>` : ''}</p>`;
 }
 
 async function resendSms(smsId) {
+  if (!requirePerm('resend_sms')) return;
   try { await api(`/sms/${smsId}/resend`, { method: 'POST' }); await loadDashboardData(); render(); }
   catch (ex) { toast(ex.message); }
 }
@@ -555,7 +683,9 @@ async function resendSms(smsId) {
 (async function init() {
   if (state.token) {
     try {
-      state.user = await api('/auth/me');
+      const me = await api('/auth/me');
+      if (!tabs[me?.role]) throw new Error('Unauthorized role.');
+      state.user = me;
       state.activeTab = tabs[state.user.role][0][0];
       await loadDashboardData();
       startAutoRefresh();

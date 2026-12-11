@@ -16,7 +16,9 @@ class RoleMiddleware
             return response()->json(['message' => 'Unauthenticated or account disabled.'], 401);
         }
 
-        if (! in_array($user->role, $roles, true)) {
+        $role = strtolower(trim((string) $user->role));
+
+        if (! in_array($role, $roles, true)) {
             return response()->json(['message' => 'Forbidden for your role.'], 403);
         }
 

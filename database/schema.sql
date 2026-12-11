@@ -66,10 +66,10 @@ CREATE TABLE transactions (
     order_id BIGINT UNSIGNED NOT NULL UNIQUE,
     amount DECIMAL(10, 2) NOT NULL,
     payment_method ENUM('cash', 'gcash') NOT NULL,
-    processed_by BIGINT UNSIGNED NOT NULL,
+    processed_by BIGINT UNSIGNED NULL,
     completed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_txn_order FOREIGN KEY (order_id) REFERENCES orders(order_id) ON DELETE CASCADE,
-    CONSTRAINT fk_txn_user FOREIGN KEY (processed_by) REFERENCES user_accounts(user_id)
+    CONSTRAINT fk_txn_user FOREIGN KEY (processed_by) REFERENCES user_accounts(user_id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
 CREATE TABLE inventory_items (
