@@ -1,0 +1,11 @@
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Block direct web access to sensitive Laravel files and directories when hosted in htdocs
+    RewriteRule ^(\.env|\.git|artisan|composer\.(json|lock)|README\.md) - [F,L,NC]
+    RewriteRule ^(app|bootstrap|config|database|python|routes|storage|tests|vendor)(/|$) - [F,L,NC]
+
+    # Route all requests into the public directory
+    RewriteCond %{REQUEST_URI} !^/public/
+    RewriteRule ^(.*)$ public/$1 [L]
+</IfModule>
